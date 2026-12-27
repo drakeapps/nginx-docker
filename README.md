@@ -12,6 +12,43 @@ This is a base nginx docker image used for nearly all of my nginx deployments.
 6. Brotli and gzip compression enabled by default, including precompressed assets
 7. Optional `CLOUDFLARE_TUNNEL` mode for origins reached through a Cloudflare Tunnel
 8. Optional `NGINX_LOG_TIMING` mode that adds request timings to the access log
+9. Proxies to backends with HTTP/1.0, one connection per request, instead of pooling upstream connections
+
+## Upstream connections
+
+Since nginx 1.29.7 (in this image since April 2026), nginx has new upstream defaults:
+
+- `proxy_http_version` defaults to 1.1.
+- nginx no longer sends `Connection: close`.
+- Every `upstream { }` block keeps up to 32 idle connections per worker, as if it said `keepalive 32;`.
+
+A pooled connection races the backend closing it:
+
+- gunicorn closes idle keep-alive connections after its `keepalive` (2 to 5 seconds, while nginx keeps them for 60).
+- gunicorn also closes them when a worker recycles at `max_requests`.
+
+If nginx sends a request down one of these connections just as the backend closes it, nginx logs:
+
+```
+upstream prematurely closed connection while reading response header from upstream
+```
+
+nginx retries a request that failed on a reused connection, so the visitor usually still gets the page. The error line is logged either way.
+
+`nginx.conf` therefore sets this at the `http` level:
+
+```nginx
+proxy_http_version 1.0;
+```
+
+An HTTP/1.0 request makes the backend close the connection after its response, so no connection is reused. This is how nginx behaved before 1.29.7. Opening a new connection to a backend on the same host or Docker network costs well under a millisecond.
+
+nginx has no `http`-level switch for the pooling itself: `keepalive` is valid only inside an `upstream` block. `proxy_http_version` is the one setting every `location` inherits. Plain `proxy_pass http://host:port;` without an `upstream` block is never pooled.
+
+A location that sets its own `proxy_http_version 1.1;` overrides this default. That is right for:
+
+- **Websockets**, which need HTTP/1.1. Set `proxy_http_version 1.1;` with the `Upgrade` and `Connection` headers, as usual.
+- **Deliberate pooling**: `keepalive N;` in the `upstream`, plus `proxy_http_version 1.1;` and `proxy_set_header Connection "";` in the location. This still races a backend that closes idle connections before nginx does: set the upstream's `keepalive_timeout` below the backend's idle timeout. It also races a backend that recycles workers, which a timeout can't fix.
 
 ## Compression
 
